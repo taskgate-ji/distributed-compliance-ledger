@@ -1,0 +1,304 @@
+---
+# Copyright 2022
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: release
+
+# yamllint disable-line rule:truthy
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+env:
+  BIN_NAME: dcld
+  COSMOVISOR_VERSION: 1.5.0
+  URL_LIVENESS_CHECK_ENABLED: true
+
+jobs:
+
+  checks:
+    name: verify release
+    runs-on: ubuntu-24.04
+    outputs:
+      included: ${{ steps.release_info.outputs.included }}
+      matrix_os: ${{ steps.release_info.outputs.matrix_os }}
+      upload_url: ${{ steps.release_info.outputs.upload_url }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get current version
+        id: current_version
+        run: |
+          git fetch --all --tags
+          tag="$(git describe --tags --exact-match)"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Get release info
+        id: release_info
+        run: |
+          release_info="$(curl -s https://api.github.com/repos/${{ github.repository }}/releases \
+              | jq '.[] | select(.tag_name == "v${{ steps.current_version.outputs.version }}")')"
+          echo "$release_info"
+          EOF="_EOF_"
+          {
+            echo "release_info<<$EOF"
+            echo "$release_info"
+            echo "$EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          asset_service_url="$(echo "$release_info" \
+              | jq -r '.assets[] | select(.name | match("^cosmovisor.service$")) | .browser_download_url')"
+          echo "service: $asset_service_url"
+
+          asset_service_conf_url="$(echo "$release_info" \
+              | jq -r '.assets[] | select(.name | match("^cosmovisor.conf$")) | .browser_download_url')"
+          echo "service_conf: $asset_service_conf_url"
+
+          asset_start_url="$(echo "$release_info" \
+              | jq -r '.assets[] | select(.name | match("^cosmovisor_start.sh$")) | .browser_download_url')"
+          echo "start: $asset_start_url"
+
+          asset_preupgrade_url="$(echo "$release_info" \
+              | jq -r '.assets[] | select(.name | match("^cosmovisor_preupgrade.sh$")) | .browser_download_url')"
+          echo "preupgrade: $asset_preupgrade_url"
+
+          asset_deploy_script_url="$(echo "$release_info" \
+              | jq -r '.assets[] | select(.name | match("^run_dcl_node$")) | .browser_download_url')"
+          echo "deploy: $asset_deploy_script_url"
+
+          upload_url="$(echo "$release_info" | jq -r '.upload_url')"
+          echo "upload_url=$upload_url" >> "$GITHUB_OUTPUT"
+
+          # build json string to use later as a job matrix
+          included=()
+          for os in "ubuntu-20.04" "ubuntu-24.04"; do
+            asset_bin_url="$(echo "$release_info" | jq -r ".assets[] | select(.name == \"${{ env.BIN_NAME }}-$os\") | .browser_download_url")"
+            asset_tgz_url="$(echo "$release_info" | jq -r ".assets[] | select(.name == \"$os.tar.gz\") | .browser_download_url")"
+            asset_cv_url="$(echo "$release_info" | jq -r ".assets[] | select(.name == \"cosmovisor-v${{ env.COSMOVISOR_VERSION }}-$os\") | .browser_download_url")"
+
+            # Check if we need to run the job for this OS
+            # For 20.04, we don't care if BIN or CV are missing (we only want TGZ and common assets)
+            if [[ -z "$asset_tgz_url" || \
+                  ( "$os" == "ubuntu-24.04" && ( -z "$asset_bin_url" || -z "$asset_cv_url" ) ) || \
+                  ( "$os" == "ubuntu-20.04" && ( -z "$asset_service_url" || -z "$asset_service_conf_url" || -z "$asset_start_url" || -z "$asset_preupgrade_url" || -z "$asset_deploy_script_url" ) ) ]]; then
+          
+              # For non-20.04, we don't want to re-check/re-upload generic assets if they are being handled by 20.04 or already exist
+              # If they are missing, 20.04 job will upload them.
+              if [[ "$os" == "ubuntu-20.04" ]]; then
+                # os|bin-url|tgz-url|cosmovisor-url|service-file-url|service-conf-file-url|start-script-url|preupgrade-script-url|deploy-script-url|tgz-filename
+                included+=("$os|$asset_bin_url|$asset_tgz_url|$asset_cv_url|$asset_service_url|$asset_service_conf_url|$asset_start_url|$asset_preupgrade_url|$asset_deploy_script_url|$os.tar.gz")
+              else
+                included+=("$os|$asset_bin_url|$asset_tgz_url|$asset_cv_url|skip|skip|skip|skip|skip|$os.tar.gz")
+              fi
+            fi
+          done
+
+          asset_macos_tgz_url="$(echo "$release_info" \
+              | jq -r '.assets[] | select(.name | match("^macos.tar.gz$")) | .browser_download_url')"
+          if [[ -z "$asset_macos_tgz_url" ]]; then
+            # bin, service file and deploy script are not considered for macos job
+            included+=("macos-14|-||-|-|-|-|-|-|macos.tar.gz")
+          fi
+
+          matrix_os="$(jq -ncR '
+              (input | split(" ")) |
+              [ .[] | split("|") | .[0] ] | if .|length > 0 then . else empty end
+            ' <<<"${included[*]}"
+          )"
+          echo "$matrix_os"
+          echo "matrix_os=$matrix_os" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "$matrix_os" ]]; then
+            included_json="$(jq -ncR '
+                (input | split(" ")) |
+                [ .[] | split("|") |
+                {"os": .[0], "bin": .[1] | length, "tgz": .[2] | length, "cosmovisor": .[3] | length, "service": .[4] | length, "service_conf": .[5] |
+                length, "start": .[6] | length, "preupgrade": .[7] | length, "deploy_script": .[8] | length, "tgz_filename": .[9]} ]
+              ' <<<"${included[*]}"
+            )"
+            echo "$included_json"
+            echo "included=$included_json" >> "$GITHUB_OUTPUT"
+          fi
+
+        shell: bash
+
+
+      - name: check release published
+        if: ${{ !steps.release_info.outputs.release_info }}
+        run: exit 1
+
+      - name: Verify upgrade handler exists
+        id: upgrade_handler
+        run: |
+          git fetch --all --tags
+          ver="$(git describe --tags --exact-match)"
+          scripts/verify_upgrade_handler.sh "$ver" || exit 1
+        shell: bash
+
+  release:
+    name: Release
+    needs: checks
+    if: needs.checks.outputs.matrix_os
+    strategy:
+      matrix:
+        os: ${{ fromJson(needs.checks.outputs.matrix_os) }}
+        include: ${{ fromJson(needs.checks.outputs.included) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Set up Go 1.x
+        uses: actions/setup-go@v5
+        with:
+          go-version: ^1.20
+
+      - name: Check out code into the Go module directory
+        uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+
+      - name: build application binary
+        if: ${{ !startsWith(matrix.os, 'ubuntu-') && (!matrix.bin || !matrix.tgz) }}
+        run: |
+          make build
+          build/${{ env.BIN_NAME }} version
+        shell: bash
+
+      - name: build application and cosmovisor binary | ubuntu
+        if: ${{ startsWith(matrix.os, 'ubuntu-') && (!matrix.bin || !matrix.tgz || !matrix.cosmovisor) }} # TODO: When archive is not present, but bin (dcld) and/or cosmovisor are already available in the release makes sense to not rebuild the existing artifacts but rather download them
+        run: |
+          UBUNTU_VERSION=$(echo "${{ matrix.os }}" | cut -d'-' -f2)
+          UBUNTU_VERSION=$UBUNTU_VERSION bash .github/workflows/ubuntu-build.sh
+          ls -la build
+        shell: bash
+
+      - name: upload to GitHub (application binary)
+        if: ${{ !matrix.bin && matrix.os == 'ubuntu-24.04' }}
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ needs.checks.outputs.upload_url }}
+          asset_path: build/${{ env.BIN_NAME }}
+          asset_name: ${{ env.BIN_NAME }}
+          asset_content_type: application/octet-stream  # TODO check for less generic type
+
+      - name: build cosmovisor binary
+        if: ${{ !startsWith(matrix.os, 'ubuntu-') && (!matrix.cosmovisor || !matrix.tgz) }}
+        run: |
+          go install "cosmossdk.io/tools/cosmovisor/cmd/cosmovisor@v${{ env.COSMOVISOR_VERSION }}"
+          GOPATH="${GOPATH:-${HOME}/go}"
+          GOBIN="${GOBIN:-${GOPATH}/bin}"
+          cp "$GOBIN/cosmovisor" build
+        shell: bash
+
+      - name: create archive with all artifacts
+        if: ${{ !matrix.tgz }}
+        run: |
+          mkdir -p build/artifacts
+          cp build/${{ env.BIN_NAME }} build/artifacts/
+          cp build/cosmovisor build/artifacts/
+          cp deployment/cosmovisor.service build/artifacts/
+          cp deployment/cosmovisor.conf build/artifacts/
+          cp deployment/ansible/roles/bootstrap/files/cosmovisor_preupgrade.sh build/artifacts/
+          cp deployment/ansible/roles/bootstrap/files/cosmovisor_start.sh build/artifacts/
+          cp deployment/scripts/run_dcl_node build/artifacts/
+
+          tar czf build/${{ matrix.tgz_filename }} -C build/artifacts .
+        shell: bash
+
+      - name: upload to GitHub (archived application binary)
+        if: ${{ !matrix.tgz }}
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ needs.checks.outputs.upload_url }}
+          asset_path: build/${{ matrix.tgz_filename }}
+          asset_name: ${{ matrix.tgz_filename }}
+          asset_content_type: application/x-gtar
+
+      - name: upload to GitHub (cosmovisor binary)
+        if: ${{ !matrix.cosmovisor && matrix.os == 'ubuntu-24.04' }}
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ needs.checks.outputs.upload_url }}
+          asset_path: build/cosmovisor
+          asset_name: cosmovisor
+          asset_content_type: application/octet-stream  # TODO check for less generic type
+
+      - name: upload to GitHub (service file)
+        if: ${{ !matrix.service }}
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ needs.checks.outputs.upload_url }}
+          asset_path: deployment/cosmovisor.service
+          asset_name: cosmovisor.service
+          asset_content_type: text/plain
+
+      - name: upload to GitHub (service conf file)
+        if: ${{ !matrix.service_conf }}
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ needs.checks.outputs.upload_url }}
+          asset_path: deployment/cosmovisor.conf
+          asset_name: cosmovisor.conf
+          asset_content_type: text/plain
+
+      - name: upload to GitHub (preupgrade script)
+        if: ${{ !matrix.preupgrade }}
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ needs.checks.outputs.upload_url }}
+          asset_path: deployment/ansible/roles/bootstrap/files/cosmovisor_preupgrade.sh
+          asset_name: cosmovisor_preupgrade.sh
+          asset_content_type: text/plain
+
+      - name: upload to GitHub (start script)
+        if: ${{ !matrix.start }}
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ needs.checks.outputs.upload_url }}
+          asset_path: deployment/ansible/roles/bootstrap/files/cosmovisor_start.sh
+          asset_name: cosmovisor_start.sh
+          asset_content_type: text/plain
+
+      - name: upload to GitHub (deploy script)
+        if: ${{ !matrix.deploy_script }}
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ needs.checks.outputs.upload_url }}
+          asset_path: deployment/scripts/run_dcl_node
+          asset_name: run_dcl_node
+          asset_content_type: text/plain

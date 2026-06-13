@@ -1,0 +1,93 @@
+---
+# Copyright 2022 Samsung Corporation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+- name: create DCL group
+  become: true
+  group:
+    name: "{{ cosmovisor.group }}"
+    state: present
+
+- name: create DCL user
+  become: true
+  user:
+    name: "{{ cosmovisor.user }}"
+    groups: "{{ cosmovisor.group }}"
+    shell: /sbin/nologin
+    append: true
+    state: present
+    create_home: true
+    home: "{{ cosmovisor.home  }}"
+
+- name: setup DCL service
+  import_tasks: setup-service.yml
+
+- name: read genesis file
+  stat:
+    path: "{{ dcl_home }}/config/genesis.json"
+  register: genesis_file
+
+- name: update type name for genesis
+  set_fact:
+    type_name: "Genesis-{{ type_name }}"
+  when: ('genesis' in group_names)
+
+- name: Fail if constant moniker index is set for multiple nodes of the same type
+  ansible.builtin.fail:
+    msg: moniler index cannot be set in case of multiple nodes of the same type [{{ group_names[0] }}]
+  when: moniker_index|default(false, true) and groups[group_names[0]]|length > 1
+
+- name: generate moniker index
+  set_fact:
+    moniker_index: "{{ moniker_index if moniker_index|default(false, true) else '%02d'|format(groups[group_names[0]].index(inventory_hostname)|int + 1) }}"
+  when: not genesis_file.stat.exists
+
+- name: debug moniker index
+  ansible.builtin.debug:
+    var: moniker_index
+    verbosity: 2
+  when: not genesis_file.stat.exists
+
+- name: generate moniker
+  set_fact:
+    moniker: "{{ company_name }}-{{ type_name }}-{{ moniker_index }}"
+  when: not genesis_file.stat.exists
+
+- name: debug moniker
+  ansible.builtin.debug:
+    var: moniker
+    verbosity: 2
+  when: not genesis_file.stat.exists
+
+- name: initialize the layout
+  changed_when: false
+  command: "{{ dcld.path }} init '{{ moniker }}' --chain-id '{{ chain_id }}' --home {{ dcl_home }}"
+  when: not genesis_file.stat.exists
+
+- name: ensure user permissions
+  file:
+    recurse: true
+    state: directory
+    owner: "{{ cosmovisor.user }}"
+    path: "{{ item }}"
+  loop:
+    - "{{ dcl_home }}"
+    - "{{ cosmovisor.log_path | dirname }}"
+
+- name: create local persistent chains directory
+  become: false
+  file:
+    path: "{{ playbook_dir }}/../persistent_chains/{{ chain_id }}"
+    state: directory
+  delegate_to: localhost
